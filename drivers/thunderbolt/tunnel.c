@@ -2429,7 +2429,7 @@ int tb_tunnel_activate(struct tb_tunnel *tunnel)
 	int res, i;
 
 	tb_tunnel_dbg(tunnel, "activating\n");
-	if (!tb_tunnel_is_dma(tunnel))
+	if (!tb_tunnel_is_dma(tunnel) && !tb_tunnel_is_pci(tunnel))
 		return -EOPNOTSUPP;
 
 	/*
