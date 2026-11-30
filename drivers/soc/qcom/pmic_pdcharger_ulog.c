@@ -19,6 +19,7 @@
 
 #define GET_CHG_ULOG_REQ		0x18
 #define SET_CHG_ULOG_PROP_REQ		0x19
+#define GET_CHG_INIT_ULOG_REQ		0x23
 
 #define LOG_DEFAULT_TIME_MS		100
 
@@ -27,6 +28,18 @@
 static bool log_to_dmesg;
 module_param(log_to_dmesg, bool, 0644);
 MODULE_PARM_DESC(log_to_dmesg, "Print PMIC ChargerPD ULOG messages to dmesg");
+
+static ulong log_categories;
+module_param(log_categories, ulong, 0444);
+MODULE_PARM_DESC(log_categories, "ChargerPD log category bitmap to enable at probe (0: keep)");
+
+static uint log_level = 4;
+module_param(log_level, uint, 0444);
+MODULE_PARM_DESC(log_level, "ChargerPD log level used with log_categories (1: err .. 4: debug)");
+
+static bool init_log;
+module_param(init_log, bool, 0444);
+MODULE_PARM_DESC(init_log, "Fetch the ChargerPD boot log at probe");
 
 struct pmic_pdcharger_ulog_hdr {
 	__le32 owner;
@@ -42,6 +55,14 @@ struct pmic_pdcharger_ulog {
 struct get_ulog_req_msg {
 	struct pmic_pdcharger_ulog_hdr	hdr;
 	u32				log_size;
+};
+
+struct set_ulog_prop_req_msg {
+	struct pmic_pdcharger_ulog_hdr	hdr;
+	__le32				reserved;
+	__le64				categories;
+	__le32				level;
+	__le32				reserved2;
 };
 
 struct get_ulog_resp_msg {
@@ -63,6 +84,35 @@ static int pmic_pdcharger_ulog_request(struct pmic_pdcharger_ulog *pg)
 			.opcode = cpu_to_le32(GET_CHG_ULOG_REQ)
 		},
 		.log_size = MAX_ULOG_SIZE
+	};
+
+	return pmic_pdcharger_ulog_write_async(pg, &req_msg, sizeof(req_msg));
+}
+
+static int pmic_pdcharger_ulog_send(struct pmic_pdcharger_ulog *pg, u32 opcode)
+{
+	struct get_ulog_req_msg req_msg = {
+		.hdr = {
+			.owner = cpu_to_le32(MSG_OWNER_CHG_ULOG),
+			.type = cpu_to_le32(MSG_TYPE_REQ_RESP),
+			.opcode = cpu_to_le32(opcode)
+		},
+		.log_size = MAX_ULOG_SIZE
+	};
+
+	return pmic_pdcharger_ulog_write_async(pg, &req_msg, sizeof(req_msg));
+}
+
+static int pmic_pdcharger_ulog_set_props(struct pmic_pdcharger_ulog *pg)
+{
+	struct set_ulog_prop_req_msg req_msg = {
+		.hdr = {
+			.owner = cpu_to_le32(MSG_OWNER_CHG_ULOG),
+			.type = cpu_to_le32(MSG_TYPE_REQ_RESP),
+			.opcode = cpu_to_le32(SET_CHG_ULOG_PROP_REQ)
+		},
+		.categories = cpu_to_le64(log_categories),
+		.level = cpu_to_le32(log_level),
 	};
 
 	return pmic_pdcharger_ulog_write_async(pg, &req_msg, sizeof(req_msg));
@@ -119,6 +169,11 @@ static int pmic_pdcharger_ulog_rpmsg_callback(struct rpmsg_device *rpdev, void *
 		schedule_delayed_work(&pg->ulog_work, msecs_to_jiffies(LOG_DEFAULT_TIME_MS));
 		pmic_pdcharger_ulog_handle_message(pg, data, len);
 		break;
+	case GET_CHG_INIT_ULOG_REQ:
+		pmic_pdcharger_ulog_handle_message(pg, data, len);
+		break;
+	case SET_CHG_ULOG_PROP_REQ:
+		break;
 	default:
 		dev_err(&pg->rpdev->dev, "Unknown opcode %u\n", opcode);
 		break;
@@ -140,6 +195,12 @@ static int pmic_pdcharger_ulog_rpmsg_probe(struct rpmsg_device *rpdev)
 	INIT_DELAYED_WORK(&pg->ulog_work, pmic_pdcharger_ulog_work);
 
 	dev_set_drvdata(dev, pg);
+
+	if (log_categories && pmic_pdcharger_ulog_set_props(pg))
+		dev_warn(dev, "failed to set the log properties\n");
+
+	if (init_log && pmic_pdcharger_ulog_send(pg, GET_CHG_INIT_ULOG_REQ))
+		dev_warn(dev, "failed to request the init log\n");
 
 	pmic_pdcharger_ulog_request(pg);
 
