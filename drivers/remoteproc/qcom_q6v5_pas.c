@@ -998,7 +998,12 @@ static int qcom_pas_probe(struct platform_device *pdev)
 
 	if (desc->early_boot) {
 		pas->rproc->state = RPROC_DETACHED;
-	} else {
+	} else if (!desc->lite_pas_id) {
+		/*
+		 * Platforms with a lite image always find it running, as boot
+		 * firmware starts it. It lacks functionality, so leave it to
+		 * qcom_pas_load() to shut it down and load the full image.
+		 */
 		ret = qcom_pas_get_boot_state_from_smp2p(pas,
 							&ready_state,
 							&crash_state);
