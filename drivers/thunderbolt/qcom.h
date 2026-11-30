@@ -131,6 +131,8 @@ struct qcom_usb4 {
 
 	struct workqueue_struct *wq;
 	struct work_struct reconcile_work;
+	struct work_struct pcie_pe_work;
+	bool pcie_path_enabled;
 	/* Cable properties of the current link, valid in LINK (and ASLEEP from LINK) */
 	struct qcusb4_link_req link;
 	/* In LINK: the FW was already told about the disconnect by WAKEUP(CBL_DIS) */

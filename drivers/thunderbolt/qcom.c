@@ -15,6 +15,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
+#include <linux/pci.h>
 #include <linux/phy/phy.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
@@ -638,6 +639,82 @@ static const struct reset_control_ops qcusb4_pcie_sync_rst_ops = {
 	.deassert = qcusb4_pcie_sync_rst_deassert,
 };
 
+/* Find the PCIe Root Port tunneled through this router, see "usb4-host-interface" */
+static struct pci_dev *qcusb4_get_tunneled_root_port(struct qcom_usb4 *qcusb4)
+{
+	struct device_node *np = qcusb4->nhi.dev->of_node;
+	struct pci_dev *pdev = NULL;
+
+	for_each_pci_dev(pdev) {
+		struct device_node *host_np;
+
+		if (pci_pcie_type(pdev) != PCI_EXP_TYPE_ROOT_PORT || !pdev->dev.of_node)
+			continue;
+
+		host_np = of_parse_phandle(pdev->dev.of_node, "usb4-host-interface", 0);
+		of_node_put(host_np);
+		if (host_np == np)
+			return pdev;
+	}
+
+	return NULL;
+}
+
+/*
+ * The PCIe controller behind a PCIe adapter can only bring up its link once the
+ * connection manager has enabled the path, see the bring-up flow in the
+ * hardware documentation: Path Enable 0 -> 1 interrupt, then the controller
+ * gets reset and starts link training. Reset the Root Port's link for that.
+ */
+static void qcusb4_pcie_pe_work(struct work_struct *work)
+{
+	struct qcom_usb4 *qcusb4 = container_of(work, struct qcom_usb4, pcie_pe_work);
+	struct device *dev = qcusb4->nhi.dev;
+	struct pci_dev *rp;
+	int ret;
+
+	rp = qcusb4_get_tunneled_root_port(qcusb4);
+	if (!rp) {
+		dev_warn(dev, "No Root Port for the PCIe tunnel\n");
+		return;
+	}
+
+	if (!READ_ONCE(qcusb4->pcie_path_enabled)) {
+		struct pci_dev *child, *tmp;
+
+		/* The tunnel is gone, so is everything behind the Root Port */
+		dev_info(dev, "PCIe path disabled, removing devices below %s\n", pci_name(rp));
+		pci_lock_rescan_remove();
+		if (rp->subordinate)
+			list_for_each_entry_safe_reverse(child, tmp, &rp->subordinate->devices, bus_list)
+				pci_stop_and_remove_bus_device(child);
+		pci_unlock_rescan_remove();
+		goto out;
+	}
+
+	dev_info(dev, "PCIe path enabled, resetting %s\n", pci_name(rp));
+
+	pci_save_state(rp);
+	pci_cfg_access_lock(rp);
+	ret = pci_bridge_secondary_bus_reset(rp);
+	pci_cfg_access_unlock(rp);
+	if (ret) {
+		dev_warn(dev, "%s: link did not come up: %d\n", pci_name(rp), ret);
+		goto out;
+	}
+
+	/*
+	 * The Root Port is hot-plug capable, so bus numbers and windows are
+	 * reserved for whatever shows up behind it.
+	 */
+	pci_lock_rescan_remove();
+	pci_rescan_bus(rp->bus);
+	pci_unlock_rescan_remove();
+
+out:
+	pci_dev_put(rp);
+}
+
 static irqreturn_t qcom_usb4_pcie_ap_irq_handler(int irq, void *data)
 {
 	struct qcom_usb4 *qcusb4 = data;
@@ -645,6 +722,13 @@ static irqreturn_t qcom_usb4_pcie_ap_irq_handler(int irq, void *data)
 
 	val = readl(qcusb4->pcie_cfg + PCIEAP_CONFIG_IRQ_STATUS);
 	writel(val, qcusb4->pcie_cfg + PCIEAP_CONFIG_IRQ_CLEAR);
+
+	dev_dbg(qcusb4->nhi.dev, "PCIe AP IRQ status 0x%x\n", val);
+
+	if (val & (PCIEAP_IRQ_PE_ASSERT | PCIEAP_IRQ_PE_DEASSERT)) {
+		WRITE_ONCE(qcusb4->pcie_path_enabled, !(val & PCIEAP_IRQ_PE_DEASSERT));
+		schedule_work(&qcusb4->pcie_pe_work);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -1973,6 +2057,10 @@ static int qcom_usb4_probe(struct platform_device *pdev)
 	init_completion(&qcusb4->disconnect_acked);
 	init_completion(&qcusb4->sleep_acked);
 	init_completion(&qcusb4->sleep_ready);
+
+	ret = devm_work_autocancel(dev, &qcusb4->pcie_pe_work, qcusb4_pcie_pe_work);
+	if (ret)
+		return ret;
 
 	qcusb4->wq = devm_alloc_ordered_workqueue(dev, "qcusb4", WQ_FREEZABLE);
 	if (!qcusb4->wq)
