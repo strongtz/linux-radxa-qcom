@@ -7488,6 +7488,11 @@ static int gcc_x1e80100_probe(struct platform_device *pdev)
 	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_ice_core_clk, true);
 	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_axi_clk, true);
 
+	/* Keep the USB4 uC memories powered across the router's sleep states */
+	qcom_branch_set_force_mem_core(regmap, gcc_usb4_0_sys_clk, true);
+	qcom_branch_set_force_mem_core(regmap, gcc_usb4_1_sys_clk, true);
+	qcom_branch_set_force_mem_core(regmap, gcc_usb4_2_sys_clk, true);
+
 	return qcom_cc_really_probe(&pdev->dev, &gcc_x1e80100_desc, regmap);
 }
 
