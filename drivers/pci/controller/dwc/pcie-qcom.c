@@ -21,6 +21,7 @@
 #include <linux/limits.h>
 #include <linux/init.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/of_pci.h>
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
@@ -193,6 +194,10 @@
 						PCIE_CAP_SLOT_POWER_LIMIT_VAL | \
 						PCIE_CAP_SLOT_POWER_LIMIT_SCALE)
 
+/* DBI port logic */
+#define PCIE_PORT_PIPE_RELATED_OFF		0xb90
+#define PIPE_GARBAGE_DATA_MODE			BIT(8)
+
 #define PERST_DELAY_US				1000
 #define FLUSH_TIMEOUT_US			100
 
@@ -305,6 +310,9 @@ struct qcom_pcie_port {
 	struct phy *phy;
 	u32 l1ss_t_power_on;
 	struct list_head perst;
+	struct reset_control *perst_rst;
+	bool external_facing;
+	struct device_node *np;
 };
 
 struct qcom_pcie {
@@ -335,6 +343,11 @@ static void __qcom_pcie_perst_assert(struct qcom_pcie *pcie, bool assert)
 	list_for_each_entry(port, &pcie->ports, list) {
 		list_for_each_entry(perst, &port->perst, list)
 			gpiod_set_value_cansleep(perst->desc, val);
+
+		if (assert)
+			reset_control_assert(port->perst_rst);
+		else
+			reset_control_deassert(port->perst_rst);
 	}
 
 	usleep_range(PERST_DELAY_US, PERST_DELAY_US + 500);
@@ -411,6 +424,61 @@ static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
 	writel(val, pci->dbi_base + offset + PCI_EXP_SLTCAP);
 
 	dw_pcie_dbi_ro_wr_dis(pci);
+}
+
+/*
+ * Root Ports leading to an external connector (e.g. tunneled through USB4) only
+ * get a link once something is plugged in. Advertise them as hot-plug capable,
+ * so that pciehp enumerates whatever shows up and the PCI core reserves bus
+ * numbers and windows for it.
+ */
+static void qcom_pcie_set_hotplug_cap(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	struct qcom_pcie_port *port;
+	u32 val;
+
+	list_for_each_entry(port, &pcie->ports, list) {
+		if (!port->external_facing)
+			continue;
+
+		dw_pcie_dbi_ro_wr_en(pci);
+
+		val = readl(pci->dbi_base + offset + PCI_EXP_SLTCAP);
+		val |= PCI_EXP_SLTCAP_HPC | PCI_EXP_SLTCAP_HPS;
+		val &= ~(PCI_EXP_SLTCAP_PCP | PCI_EXP_SLTCAP_MRLSP |
+			 PCI_EXP_SLTCAP_AIP | PCI_EXP_SLTCAP_PIP |
+			 PCI_EXP_SLTCAP_EIP);
+		writel(val, pci->dbi_base + offset + PCI_EXP_SLTCAP);
+
+		val = readl(pci->dbi_base + offset + PCI_EXP_LNKCAP);
+		val |= PCI_EXP_LNKCAP_DLLLARC;
+		writel(val, pci->dbi_base + offset + PCI_EXP_LNKCAP);
+
+		/*
+		 * Tunneled Root Ports have no PHY behind the PIPE interface, bypass
+		 * the PIPE garbage data filter that only makes sense with one.
+		 */
+		if (!port->phy) {
+			val = readl(pci->dbi_base + PCIE_PORT_PIPE_RELATED_OFF);
+			val |= PIPE_GARBAGE_DATA_MODE;
+			writel(val, pci->dbi_base + PCIE_PORT_PIPE_RELATED_OFF);
+
+			/*
+			 * Low power link states are not supported through the
+			 * tunnel. The ASPM Support field of Link Capabilities is
+			 * hardwired, so ASPM is kept off by
+			 * qcom_pcie_fixup_tunneled_link() instead.
+			 */
+			val = readl(pcie->parf + PARF_PM_CTRL);
+			val |= REQ_NOT_ENTR_L1;
+			writel(val, pcie->parf + PARF_PM_CTRL);
+		}
+
+		dw_pcie_dbi_ro_wr_dis(pci);
+		break;
+	}
 }
 
 static void qcom_pcie_configure_dbi_base(struct qcom_pcie *pcie)
@@ -1129,6 +1197,7 @@ static int qcom_pcie_post_init_2_7_0(struct qcom_pcie *pcie)
 				pcie->parf + PARF_NO_SNOOP_OVERRIDE);
 
 	qcom_pcie_set_slot_cap(pcie->pci);
+	qcom_pcie_set_hotplug_cap(pcie);
 
 	return 0;
 }
@@ -1952,12 +2021,58 @@ static irqreturn_t qcom_pcie_global_irq_thread(int irq, void *data)
 	if (test_and_clear_bit(INT_ALL_LINK_DOWN, &status)) {
 		dev_dbg(dev, "Received Link down event\n");
 		for_each_pci_bridge(port, pp->bridge->bus) {
-			if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT)
+			/* pciehp takes care of surprise removal on hot-plug slots */
+			if (pci_pcie_type(port) == PCI_EXP_TYPE_ROOT_PORT &&
+			    !port->is_hotplug_bridge)
 				pci_host_handle_link_down(port);
 		}
 	}
 
 	return IRQ_HANDLED;
+}
+
+/*
+ * A Root Port tunneled through USB4 only works while the USB4 host router is
+ * powered. Make the router a supplier of the Root Port, like ACPI platforms do
+ * through the "usb4-host-interface" property, so that it does not runtime
+ * suspend underneath an active tunnel.
+ */
+static void qcom_pcie_link_usb4_hosts(struct qcom_pcie *pcie)
+{
+	struct dw_pcie_rp *pp = &pcie->pci->pp;
+	struct device *dev = pcie->pci->dev;
+	struct qcom_pcie_port *port;
+	struct pci_dev *rp;
+
+	list_for_each_entry(port, &pcie->ports, list) {
+		struct platform_device *host;
+		struct device_node *host_np;
+
+		host_np = of_parse_phandle(port->np, "usb4-host-interface", 0);
+		if (!host_np)
+			continue;
+
+		host = of_find_device_by_node(host_np);
+		of_node_put(host_np);
+		if (!host)
+			continue;
+
+		for_each_pci_bridge(rp, pp->bridge->bus) {
+			if (rp->dev.of_node != port->np)
+				continue;
+
+			pm_runtime_get_sync(&rp->dev);
+			if (!device_link_add(&rp->dev, &host->dev,
+					     DL_FLAG_AUTOREMOVE_SUPPLIER |
+					     DL_FLAG_RPM_ACTIVE |
+					     DL_FLAG_PM_RUNTIME))
+				dev_warn(dev, "Failed to link %s to %s\n",
+					 pci_name(rp), dev_name(&host->dev));
+			pm_runtime_put(&rp->dev);
+		}
+
+		put_device(&host->dev);
+	}
 }
 
 static void qcom_pci_free_msi(void *ptr)
@@ -2106,6 +2221,11 @@ parse_child_node:
 	return 0;
 }
 
+static void qcom_pcie_put_perst_rst(void *data)
+{
+	reset_control_put(data);
+}
+
 static int qcom_pcie_parse_port(struct qcom_pcie *pcie, struct device_node *node)
 {
 	struct device *dev = pcie->pci->dev;
@@ -2114,16 +2234,30 @@ static int qcom_pcie_parse_port(struct qcom_pcie *pcie, struct device_node *node
 	struct phy *phy;
 	int ret;
 
-	phy = devm_of_phy_get(dev, node, NULL);
+	/* Root Ports tunneled through USB4 have no PHY of their own */
+	phy = devm_of_phy_optional_get(dev, node, NULL);
 	if (IS_ERR(phy))
 		return PTR_ERR(phy);
 
-	if (!of_property_read_u32(dev->of_node, "num-lanes", &num_lanes))
+	if (phy && !of_property_read_u32(dev->of_node, "num-lanes", &num_lanes))
 		phy_set_bus_width(phy, num_lanes);
 
 	port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
 	if (!port)
 		return -ENOMEM;
+
+	/* PERST# may also be a reset line, e.g. driven by a USB4 router */
+	port->perst_rst = of_reset_control_get_optional_exclusive(node, "perst");
+	if (IS_ERR(port->perst_rst))
+		return dev_err_probe(dev, PTR_ERR(port->perst_rst),
+				     "Failed to get PERST# reset\n");
+
+	ret = devm_add_action_or_reset(dev, qcom_pcie_put_perst_rst, port->perst_rst);
+	if (ret)
+		return ret;
+
+	port->external_facing = of_property_read_bool(node, "external-facing");
+	port->np = node;
 
 	ret = phy_init(phy);
 	if (ret)
@@ -2403,6 +2537,8 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 
 	qcom_pcie_icc_opp_update(pcie);
 
+	qcom_pcie_link_usb4_hosts(pcie);
+
 	if (pcie->mhi)
 		qcom_pcie_init_debugfs(pcie);
 
@@ -2629,6 +2765,26 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x0107, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x0302, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
+
+/*
+ * A Root Port tunneled through USB4 advertises ASPM L1 in its hardwired Link
+ * Capabilities, but the link behind it keeps falling into Recovery with L1
+ * enabled and eventually goes down. Keep ASPM off on that link.
+ */
+static void qcom_pcie_fixup_tunneled_link(struct pci_dev *dev)
+{
+	struct pci_dev *rp = pci_upstream_bridge(dev);
+
+	if (!rp || pci_pcie_type(rp) != PCI_EXP_TYPE_ROOT_PORT)
+		return;
+
+	if (!of_property_present(rp->dev.of_node, "usb4-host-interface"))
+		return;
+
+	pci_info(dev, "disabling ASPM on the USB4 tunneled link\n");
+	pci_disable_link_state(dev, PCIE_LINK_STATE_ALL);
+}
+DECLARE_PCI_FIXUP_FINAL(PCI_ANY_ID, PCI_ANY_ID, qcom_pcie_fixup_tunneled_link);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
