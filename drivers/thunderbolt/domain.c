@@ -490,6 +490,7 @@ err_ctl_stop:
 
 	return ret;
 }
+EXPORT_SYMBOL_NS_GPL(tb_domain_remove, "THUNDERBOLT_NHI");
 
 /**
  * tb_domain_remove() - Removes and releases a domain
@@ -612,6 +613,7 @@ int tb_domain_runtime_suspend(struct tb *tb)
 	tb_ctl_stop(tb->ctl);
 	return 0;
 }
+EXPORT_SYMBOL_NS_GPL(tb_domain_runtime_suspend, "THUNDERBOLT_NHI");
 
 int tb_domain_runtime_resume(struct tb *tb)
 {
@@ -623,6 +625,7 @@ int tb_domain_runtime_resume(struct tb *tb)
 	}
 	return 0;
 }
+EXPORT_SYMBOL_NS_GPL(tb_domain_runtime_resume, "THUNDERBOLT_NHI");
 
 /**
  * tb_domain_disapprove_switch() - Disapprove switch

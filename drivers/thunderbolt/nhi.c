@@ -880,6 +880,7 @@ static void ring_sync_irq(struct tb_ring *ring)
 	if (ring->irq > 0)
 		synchronize_irq(ring->irq);
 }
+EXPORT_SYMBOL_NS_GPL(nhi_msi_thread, "THUNDERBOLT_NHI");
 
 /**
  * tb_ring_flush() - Waits for a ring to be empty
@@ -1164,6 +1165,7 @@ irqreturn_t nhi_msi(int irq, void *data)
 {
 	return IRQ_WAKE_THREAD;
 }
+EXPORT_SYMBOL_NS_GPL(nhi_msi, "THUNDERBOLT_NHI");
 
 static int __nhi_suspend_noirq(struct device *dev, bool wakeup)
 {
@@ -1341,6 +1343,7 @@ void nhi_shutdown(struct tb_nhi *nhi)
 	if (nhi->ops->shutdown)
 		nhi->ops->shutdown(nhi);
 }
+EXPORT_SYMBOL_NS_GPL(nhi_shutdown, "THUNDERBOLT_NHI");
 
 static void nhi_reset(struct tb_nhi *nhi)
 {
@@ -1491,6 +1494,7 @@ int nhi_probe(struct tb_nhi *nhi)
 
 	return 0;
 }
+EXPORT_SYMBOL_NS_GPL(nhi_probe, "THUNDERBOLT_NHI");
 
 /*
  * The tunneled pci bridges are siblings of us. Use resume_noirq to reenable
@@ -1513,3 +1517,4 @@ const struct dev_pm_ops nhi_pm_ops = {
 	.runtime_suspend = nhi_runtime_suspend,
 	.runtime_resume = nhi_runtime_resume,
 };
+EXPORT_SYMBOL_NS_GPL(nhi_pm_ops, "THUNDERBOLT_NHI");

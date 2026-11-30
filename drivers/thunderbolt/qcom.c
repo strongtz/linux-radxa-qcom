@@ -2295,5 +2295,6 @@ static struct platform_driver qcom_usb4_driver = {
 };
 MODULE_DESCRIPTION("Qualcomm USB4 driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("THUNDERBOLT_NHI");
 
 module_platform_driver(qcom_usb4_driver);
