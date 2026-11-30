@@ -30,6 +30,21 @@
  * can't use MSI on some PCIe controllers in EL1. But we can add them
  * here for EL2.
  */
+&pcie0 {
+	iommu-map = <0 &pcie_smmu 0x0 0x10000>;
+	msi-map = <0 &gic_its 0x80000 0x10000>;
+};
+
+&pcie1 {
+	iommu-map = <0 &pcie_smmu 0x10000 0x10000>;
+	msi-map = <0 &gic_its 0x90000 0x10000>;
+};
+
+&pcie2 {
+	iommu-map = <0 &pcie_smmu 0x20000 0x10000>;
+	msi-map = <0 &gic_its 0xa0000 0x10000>;
+};
+
 &pcie3 {
 	iommu-map = <0 &pcie_smmu 0x30000 0x10000>;
 	msi-map = <0 &gic_its 0xb0000 0x10000>;
