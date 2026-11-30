@@ -71,9 +71,17 @@
 
 				port@1 {
 					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
 
-					pmic_glink_ss0_ss_in: endpoint {
+					pmic_glink_ss0_ss_in: endpoint@0 {
+						reg = <0>;
 						remote-endpoint = <&retimer_ss0_ss_out>;
+					};
+
+					pmic_glink_ss0_usb4_in: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&usb4_0_mode_in>;
 					};
 				};
 
@@ -108,9 +116,17 @@
 
 				port@1 {
 					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
 
-					pmic_glink_ss1_ss_in: endpoint {
+					pmic_glink_ss1_ss_in: endpoint@0 {
+						reg = <0>;
 						remote-endpoint = <&retimer_ss1_ss_out>;
+					};
+
+					pmic_glink_ss1_usb4_in: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&usb4_1_mode_in>;
 					};
 				};
 
@@ -145,9 +161,17 @@
 
 				port@1 {
 					reg = <1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
 
-					pmic_glink_ss2_ss_in: endpoint {
+					pmic_glink_ss2_ss_in: endpoint@0 {
+						reg = <0>;
 						remote-endpoint = <&retimer_ss2_ss_out>;
+					};
+
+					pmic_glink_ss2_usb4_in: endpoint@1 {
+						reg = <1>;
+						remote-endpoint = <&usb4_2_mode_in>;
 					};
 				};
 
@@ -1552,6 +1576,36 @@
 
 &uart21 {
 	compatible = "qcom,geni-debug-uart";
+	status = "okay";
+};
+
+&usb4_0_mode_in {
+	remote-endpoint = <&pmic_glink_ss0_usb4_in>;
+};
+
+&usb4_router0 {
+	firmware-name = "qcom/x1e80100/LENOVO/83ED/usb4.bin";
+
+	status = "okay";
+};
+
+&usb4_1_mode_in {
+	remote-endpoint = <&pmic_glink_ss1_usb4_in>;
+};
+
+&usb4_router1 {
+	firmware-name = "qcom/x1e80100/LENOVO/83ED/usb4.bin";
+
+	status = "okay";
+};
+
+&usb4_2_mode_in {
+	remote-endpoint = <&pmic_glink_ss2_usb4_in>;
+};
+
+&usb4_router2 {
+	firmware-name = "qcom/x1e80100/LENOVO/83ED/usb4.bin";
+
 	status = "okay";
 };
 
