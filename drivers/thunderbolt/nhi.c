@@ -1126,7 +1126,8 @@ irqreturn_t nhi_msi_thread(int irq, void *data)
 		if ((value & (1 << (bit % 32))) == 0)
 			continue;
 		if (type == 2) {
-			dev_warn(nhi->dev, "RX overflow for ring %d\n", hop);
+			dev_warn_ratelimited(nhi->dev, "RX overflow for ring %d\n",
+					     hop);
 			continue;
 		}
 		if (type == 0)
