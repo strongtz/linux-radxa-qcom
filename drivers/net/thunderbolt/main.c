@@ -23,6 +23,7 @@
 #include <linux/workqueue.h>
 
 #include <net/ip6_checksum.h>
+#include <net/page_pool/helpers.h>
 
 #include "trace.h"
 
@@ -175,6 +176,7 @@ struct tbnet_ring {
  *	    network packet consists of multiple Thunderbolt frames.
  *	    In host byte order.
  * @rx_ring: Software ring holding Rx frames
+ * @page_pool: Pool of DMA mapped pages backing the Rx ring
  * @frame_id: Frame ID use for next Tx packet
  *            (if %TBNET_MATCH_FRAGS_ID is supported in both ends)
  * @tx_ring: Software ring holding Tx frames
@@ -199,6 +201,7 @@ struct tbnet {
 	struct work_struct disconnect_work;
 	struct thunderbolt_ip_frame_header rx_hdr;
 	struct tbnet_ring rx_ring;
+	struct page_pool *page_pool;
 	atomic_t frame_id;
 	struct tbnet_ring tx_ring;
 };
@@ -328,7 +331,7 @@ static void stop_login(struct tbnet *net)
 	netdev_dbg(net->dev, "login stopped\n");
 }
 
-static void tbnet_free_buffers(struct tbnet_ring *ring)
+static void tbnet_free_buffers(struct tbnet *net, struct tbnet_ring *ring)
 {
 	unsigned int i;
 
@@ -353,6 +356,13 @@ static void tbnet_free_buffers(struct tbnet_ring *ring)
 		}
 
 		trace_tbnet_free_frame(i, tf->page, tf->frame.buffer_phy, dir);
+
+		if (!ring->ring->is_tx) {
+			/* Rx pages stay mapped for as long as the pool lives */
+			page_pool_put_full_page(net->page_pool, tf->page, false);
+			tf->page = NULL;
+			continue;
+		}
 
 		if (tf->frame.buffer_phy)
 			dma_unmap_page(dma_dev, tf->frame.buffer_phy, size,
@@ -406,8 +416,8 @@ static void tbnet_tear_down(struct tbnet *net, bool send_logout)
 
 		tb_ring_stop(net->rx_ring.ring);
 		tb_ring_stop(net->tx_ring.ring);
-		tbnet_free_buffers(&net->rx_ring);
-		tbnet_free_buffers(&net->tx_ring);
+		tbnet_free_buffers(net, &net->rx_ring);
+		tbnet_free_buffers(net, &net->tx_ring);
 
 		tb_xdomain_release_in_hopid(net->xd, net->remote_transmit_path);
 		net->remote_transmit_path = 0;
@@ -509,7 +519,6 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 	int ret;
 
 	while (nbuffers--) {
-		struct device *dma_dev = tb_ring_dma_device(ring->ring);
 		unsigned int index = ring->prod & (TBNET_RING_SIZE - 1);
 		struct tbnet_frame *tf = &ring->frames[index];
 		dma_addr_t dma_addr;
@@ -519,21 +528,16 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 
 		/* Allocate page (order > 0) so that it can hold maximum
 		 * ThunderboltIP frame (4kB) and the additional room for
-		 * SKB shared info required by build_skb().
+		 * SKB shared info required by build_skb(). The pool keeps
+		 * the pages DMA mapped and synced for the device.
 		 */
-		tf->page = dev_alloc_pages(TBNET_RX_PAGE_ORDER);
+		tf->page = page_pool_dev_alloc_pages(net->page_pool);
 		if (!tf->page) {
 			ret = -ENOMEM;
 			goto err_free;
 		}
 
-		dma_addr = dma_map_page(dma_dev, tf->page, 0,
-					TBNET_RX_PAGE_SIZE, DMA_FROM_DEVICE);
-		if (dma_mapping_error(dma_dev, dma_addr)) {
-			ret = -ENOMEM;
-			goto err_free;
-		}
-
+		dma_addr = page_pool_get_dma_addr(tf->page);
 		tf->frame.buffer_phy = dma_addr;
 		tf->dev = net->dev;
 
@@ -548,7 +552,7 @@ static int tbnet_alloc_rx_buffers(struct tbnet *net, unsigned int nbuffers)
 	return 0;
 
 err_free:
-	tbnet_free_buffers(ring);
+	tbnet_free_buffers(net, ring);
 	return ret;
 }
 
@@ -598,7 +602,7 @@ static int tbnet_alloc_tx_buffers(struct tbnet *net)
 
 		tf->page = alloc_page(GFP_KERNEL);
 		if (!tf->page) {
-			tbnet_free_buffers(ring);
+			tbnet_free_buffers(net, ring);
 			return -ENOMEM;
 		}
 
@@ -607,7 +611,7 @@ static int tbnet_alloc_tx_buffers(struct tbnet *net)
 		if (dma_mapping_error(dma_dev, dma_addr)) {
 			__free_page(tf->page);
 			tf->page = NULL;
-			tbnet_free_buffers(ring);
+			tbnet_free_buffers(net, ring);
 			return -ENOMEM;
 		}
 
@@ -695,9 +699,9 @@ static void tbnet_connected_work(struct work_struct *work)
 	return;
 
 err_free_tx_buffers:
-	tbnet_free_buffers(&net->tx_ring);
+	tbnet_free_buffers(net, &net->tx_ring);
 err_free_rx_buffers:
-	tbnet_free_buffers(&net->rx_ring);
+	tbnet_free_buffers(net, &net->rx_ring);
 err_stop_rings:
 	tb_ring_stop(net->rx_ring.ring);
 	tb_ring_stop(net->tx_ring.ring);
@@ -852,8 +856,8 @@ static int tbnet_poll(struct napi_struct *napi, int budget)
 		if (!frame)
 			break;
 
-		dma_unmap_page(dma_dev, frame->buffer_phy,
-			       TBNET_RX_PAGE_SIZE, DMA_FROM_DEVICE);
+		dma_sync_single_for_cpu(dma_dev, frame->buffer_phy,
+					TBNET_FRAME_SIZE, DMA_FROM_DEVICE);
 
 		tf = container_of(frame, typeof(*tf), frame);
 
@@ -866,7 +870,7 @@ static int tbnet_poll(struct napi_struct *napi, int budget)
 		if (!tbnet_check_frame(net, tf, hdr)) {
 			trace_tbnet_invalid_rx_ip_frame(hdr->frame_size,
 				hdr->frame_id, hdr->frame_index, hdr->frame_count);
-			__free_pages(page, TBNET_RX_PAGE_ORDER);
+			page_pool_recycle_direct(net->page_pool, page);
 			dev_kfree_skb_any(net->skb);
 			net->skb = NULL;
 			continue;
@@ -881,11 +885,12 @@ static int tbnet_poll(struct napi_struct *napi, int budget)
 			skb = build_skb(page_address(page),
 					TBNET_RX_PAGE_SIZE);
 			if (!skb) {
-				__free_pages(page, TBNET_RX_PAGE_ORDER);
+				page_pool_recycle_direct(net->page_pool, page);
 				net->stats.rx_errors++;
 				break;
 			}
 
+			skb_mark_for_recycle(skb);
 			skb_reserve(skb, hdr_size);
 			skb_put(skb, frame_size);
 
@@ -936,6 +941,23 @@ static void tbnet_start_poll(void *data)
 	napi_schedule(&net->napi);
 }
 
+static struct page_pool *tbnet_create_page_pool(struct tbnet *net)
+{
+	struct page_pool_params pp = {
+		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+		.order = TBNET_RX_PAGE_ORDER,
+		.pool_size = TBNET_RING_SIZE,
+		.nid = NUMA_NO_NODE,
+		.dev = tb_ring_dma_device(net->rx_ring.ring),
+		.napi = &net->napi,
+		.netdev = net->dev,
+		.dma_dir = DMA_FROM_DEVICE,
+		.max_len = TBNET_FRAME_SIZE,
+	};
+
+	return page_pool_create(&pp);
+}
+
 static int tbnet_open(struct net_device *dev)
 {
 	struct tbnet *net = netdev_priv(dev);
@@ -984,6 +1006,20 @@ static int tbnet_open(struct net_device *dev)
 	}
 	net->rx_ring.ring = ring;
 
+	net->page_pool = tbnet_create_page_pool(net);
+	if (IS_ERR(net->page_pool)) {
+		int ret = PTR_ERR(net->page_pool);
+
+		netdev_err(dev, "failed to create Rx page pool\n");
+		net->page_pool = NULL;
+		tb_ring_free(net->rx_ring.ring);
+		net->rx_ring.ring = NULL;
+		tb_xdomain_release_out_hopid(xd, hopid);
+		tb_ring_free(net->tx_ring.ring);
+		net->tx_ring.ring = NULL;
+		return ret;
+	}
+
 	tb_ring_throttling(net->tx_ring.ring, TBNET_THROTTLING);
 	tb_ring_throttling(net->rx_ring.ring, TBNET_THROTTLING);
 
@@ -1004,6 +1040,11 @@ static int tbnet_stop(struct net_device *dev)
 
 	tb_ring_free(net->rx_ring.ring);
 	net->rx_ring.ring = NULL;
+
+	dev_kfree_skb_any(net->skb);
+	net->skb = NULL;
+	page_pool_destroy(net->page_pool);
+	net->page_pool = NULL;
 
 	tb_xdomain_release_out_hopid(net->xd, net->local_transmit_path);
 	tb_ring_free(net->tx_ring.ring);
