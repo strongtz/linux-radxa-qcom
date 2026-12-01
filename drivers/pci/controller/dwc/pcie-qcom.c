@@ -1966,6 +1966,13 @@ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
 	if (ret)
 		return ret;
 
+	/*
+	 * The link may have come up with a different speed and width than at
+	 * probe time, e.g. a USB4 tunneled Root Port only gets a link once the
+	 * tunnel exists, so scale the interconnect bandwidth to it.
+	 */
+	qcom_pcie_icc_opp_update(pcie);
+
 	dev_dbg(dev, "Root Port reset completed\n");
 
 	return 0;
