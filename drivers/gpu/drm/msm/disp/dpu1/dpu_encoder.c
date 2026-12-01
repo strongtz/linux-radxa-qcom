@@ -2068,6 +2068,7 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 	struct dpu_hw_ctl *ctl = enc_master->hw_ctl;
 	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_pingpong *hw_pp[MAX_CHANNELS_PER_ENC];
+	struct drm_dsc_config half_dsc;
 	int this_frame_slices;
 	int intf_ip_w, enc_ip_w;
 	int dsc_common_mode;
@@ -2101,6 +2102,18 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 
 	enc_ip_w = intf_ip_w / num_dsc;
 	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+
+	/*
+	 * Four DSC encoders driving a single interface are merged by the DSC
+	 * 4HS merge block: each pair compresses one half of the picture, and
+	 * both halves are then merged into a single stream.
+	 */
+	if (num_dsc == 4 && (dsc_common_mode & DSC_MODE_MULTIPLEX)) {
+		dsc_common_mode |= DSC_MODE_4HS_MERGE;
+		half_dsc = *dsc;
+		half_dsc.pic_width = pic_width / 2;
+		dsc = &half_dsc;
+	}
 
 	for (i = 0; i < num_dsc; i++)
 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],

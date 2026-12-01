@@ -12,6 +12,8 @@
 #define DSC_MODE_SPLIT_PANEL            BIT(0)
 #define DSC_MODE_MULTIPLEX              BIT(1)
 #define DSC_MODE_VIDEO                  BIT(2)
+/* two DSC pairs merged into a single interface */
+#define DSC_MODE_4HS_MERGE              BIT(3)
 
 struct dpu_hw_dsc;
 
@@ -61,6 +63,8 @@ struct dpu_hw_dsc {
 	/* dsc */
 	enum dpu_dsc idx;
 	const struct dpu_dsc_cfg *caps;
+	/* has the DSC 4HS merge registers */
+	bool has_4hs_merge;
 
 	/* ops */
 	struct dpu_hw_dsc_ops ops;
@@ -73,7 +77,8 @@ struct dpu_hw_dsc *dpu_hw_dsc_init(struct drm_device *dev,
 
 struct dpu_hw_dsc *dpu_hw_dsc_init_1_2(struct drm_device *dev,
 				       const struct dpu_dsc_cfg *cfg,
-				       void __iomem *addr);
+				       void __iomem *addr,
+				       const struct dpu_mdss_version *mdss_ver);
 
 static inline struct dpu_hw_dsc *to_dpu_hw_dsc(struct dpu_hw_blk *hw)
 {

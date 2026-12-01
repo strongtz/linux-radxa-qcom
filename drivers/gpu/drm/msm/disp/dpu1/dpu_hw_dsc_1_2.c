@@ -4,6 +4,8 @@
  * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved
  */
 
+#include <linux/bitfield.h>
+
 #include <drm/drm_managed.h>
 
 #include <drm/display/drm_dsc_helper.h>
@@ -57,6 +59,16 @@
 #define DSC_CFG                    0x04
 #define DSC_DATA_IN_SWAP           0x08
 #define DSC_CLK_CTRL               0x0C
+#define DSC_4HS_MERGE_EN           0x10
+#define DSC_4HS_MERGE_CFG          0x14
+
+/*
+ * Documented as CMD_MODE, but the downstream driver sets it for video mode
+ * and clears it for command mode.
+ */
+#define DSC_4HS_MERGE_CFG_VIDEO          BIT(0)
+#define DSC_4HS_MERGE_CFG_PADDING        GENMASK(11, 8)
+#define DSC_4HS_MERGE_CFG_ALIGNMENT      GENMASK(15, 12)
 
 static int _dsc_calc_output_buf_max_addr(struct dpu_hw_dsc *hw_dsc, int num_softslice)
 {
@@ -81,8 +93,50 @@ static void dpu_hw_dsc_disable_1_2(struct dpu_hw_dsc *hw_dsc)
 	DPU_REG_WRITE(hw, DSC_CMN_MAIN_CNF, 0);
 	DPU_REG_WRITE(hw, sblk->ctl.base + DSC_CFG, 0);
 
+	if (hw_dsc->has_4hs_merge) {
+		DPU_REG_WRITE(hw, sblk->ctl.base + DSC_4HS_MERGE_EN, 0);
+		DPU_REG_WRITE(hw, sblk->ctl.base + DSC_4HS_MERGE_CFG, 0);
+	}
+
 	DPU_REG_WRITE(hw, sblk->enc.base + ENC_DF_CTRL, 0);
 	DPU_REG_WRITE(hw, sblk->enc.base + DSC_MAIN_CONF, 0);
+}
+
+/*
+ * In the 4HS merge mode, the compressed lines of the left and of the right
+ * DSC pairs are merged into a single stream. The merge drops the padding of
+ * the 8-byte DSC output bus at the end of the left half of a line, and needs
+ * to know how many bytes of the right half complete the last 16-byte word
+ * of the left half.
+ */
+static void dpu_hw_dsc_config_4hs_merge_1_2(struct dpu_hw_dsc *hw_dsc,
+					    struct drm_dsc_config *dsc,
+					    u32 mode)
+{
+	struct dpu_hw_blk_reg_map *hw = &hw_dsc->hw;
+	const struct dpu_dsc_sub_blks *sblk = hw_dsc->caps->sblk;
+	u32 bytes_per_pair, padding = 0, alignment = 0, data = 0;
+
+	if (!hw_dsc->has_4hs_merge)
+		return;
+
+	if (mode & DSC_MODE_4HS_MERGE) {
+		bytes_per_pair = 2 * DIV_ROUND_UP(dsc->slice_width * dsc->bits_per_pixel,
+						  8 << 4);
+		if (bytes_per_pair % 8)
+			padding = 8 - bytes_per_pair % 8;
+		if ((bytes_per_pair + padding) % 16)
+			alignment = 16 - (bytes_per_pair + padding) % 16;
+
+		data = FIELD_PREP(DSC_4HS_MERGE_CFG_PADDING, padding) |
+		       FIELD_PREP(DSC_4HS_MERGE_CFG_ALIGNMENT, alignment);
+		if (mode & DSC_MODE_VIDEO)
+			data |= DSC_4HS_MERGE_CFG_VIDEO;
+	}
+
+	DPU_REG_WRITE(hw, sblk->ctl.base + DSC_4HS_MERGE_CFG, data);
+	DPU_REG_WRITE(hw, sblk->ctl.base + DSC_4HS_MERGE_EN,
+		      (mode & DSC_MODE_4HS_MERGE) ? BIT(0) : 0);
 }
 
 static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
@@ -111,7 +165,9 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 		data |= BIT(1);
 
 	num_active_slice_per_enc = dsc->slice_count;
-	if (mode & DSC_MODE_MULTIPLEX)
+	if (mode & DSC_MODE_4HS_MERGE)
+		num_active_slice_per_enc = dsc->slice_count / 4;
+	else if (mode & DSC_MODE_MULTIPLEX)
 		num_active_slice_per_enc = dsc->slice_count / 2;
 
 	data |= (num_active_slice_per_enc & 0x3) << 7;
@@ -237,6 +293,8 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 		data |= BIT(17);
 
 	DPU_REG_WRITE(hw, sblk->ctl.base + DSC_CFG, data);
+
+	dpu_hw_dsc_config_4hs_merge_1_2(hw_dsc, dsc, mode);
 }
 
 static void dpu_hw_dsc_config_thresh_1_2(struct dpu_hw_dsc *hw_dsc,
@@ -374,11 +432,13 @@ static void _setup_dcs_ops_1_2(struct dpu_hw_dsc_ops *ops)
  * @dev:  Corresponding device for devres management
  * @cfg:  DSC catalog entry for which driver object is required
  * @addr: Mapped register io address of MDP
+ * @mdss_ver: MDSS version of the DSC block
  * Returns: Error code or allocated dpu_hw_dsc context
  */
 struct dpu_hw_dsc *dpu_hw_dsc_init_1_2(struct drm_device *dev,
 				       const struct dpu_dsc_cfg *cfg,
-				       void __iomem *addr)
+				       void __iomem *addr,
+				       const struct dpu_mdss_version *mdss_ver)
 {
 	struct dpu_hw_dsc *c;
 
@@ -391,6 +451,8 @@ struct dpu_hw_dsc *dpu_hw_dsc_init_1_2(struct drm_device *dev,
 
 	c->idx = cfg->id;
 	c->caps = cfg;
+	/* DPU 9.0 moved the 4HS merge controls to dedicated registers. */
+	c->has_4hs_merge = mdss_ver->core_major_ver >= 9;
 	_setup_dcs_ops_1_2(&c->ops);
 
 	return c;
