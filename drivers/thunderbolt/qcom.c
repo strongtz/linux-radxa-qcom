@@ -1797,6 +1797,29 @@ static int qcusb4_router_resume(struct tb_nhi *nhi)
 	return qcusb4_exit_sleep(qcusb4);
 }
 
+/*
+ * Waking the router from sleep with the USB4 link up doesn't reliably bring the
+ * link back to CL0: the tunnels are lost and the control channel stops
+ * responding. Keep the router out of runtime sleep for as long as the link is
+ * up; it still sleeps while idle.
+ */
+static void qcusb4_sync_link_pm_ref(struct qcom_usb4 *qcusb4)
+{
+	bool link = qcusb4->current_state == QCUSB4_LINK;
+
+	lockdep_assert_held(&qcusb4->state_lock);
+
+	if (link == qcusb4->link_pm_ref)
+		return;
+
+	if (link)
+		pm_runtime_get_noresume(qcusb4->nhi.dev);
+	else
+		pm_runtime_put_noidle(qcusb4->nhi.dev);
+
+	qcusb4->link_pm_ref = link;
+}
+
 /* Brings the hardware in line with what the Type-C side asked for */
 static void qcusb4_reconcile_work(struct work_struct *work)
 {
@@ -1821,6 +1844,8 @@ static void qcusb4_reconcile_work(struct work_struct *work)
 		} else if (qcusb4->current_state == QCUSB4_LINK && !req.usb4) {
 			qcusb4_link_to_idle(qcusb4);
 		}
+
+		qcusb4_sync_link_pm_ref(qcusb4);
 	}
 
 	pm_runtime_mark_last_busy(dev);
@@ -2338,6 +2363,8 @@ static void qcom_usb4_remove(struct platform_device *pdev)
 	/* Only stays ASLEEP if the runtime resume above failed, nothing to do then */
 	if (qcusb4->current_state == QCUSB4_IDLE || qcusb4->current_state == QCUSB4_LINK)
 		qcusb4_power_off(qcusb4);
+
+	qcusb4_sync_link_pm_ref(qcusb4);
 }
 
 static const struct qcom_usb4_router_instance_data x1e80100_instances[] = {

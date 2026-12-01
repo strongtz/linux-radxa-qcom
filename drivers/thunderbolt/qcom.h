@@ -137,6 +137,8 @@ struct qcom_usb4 {
 	struct qcusb4_link_req link;
 	/* In LINK: the FW was already told about the disconnect by WAKEUP(CBL_DIS) */
 	bool link_fw_gone;
+	/* Runtime PM reference held while the USB4 link is up */
+	bool link_pm_ref;
 
 	/* Registers that need manual save-restore */
 	u32 router_cs_1_val;
