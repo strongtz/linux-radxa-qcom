@@ -1503,7 +1503,9 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	 * 1 LM, 1 INTF
 	 * 2 LM, 1 INTF (stream merge to support high resolution interfaces)
 	 *
-	 * If DSC is enabled, use 2 LMs for 2:2:1 topology
+	 * If DSC is enabled, use 2 LMs for 2:2:1 topology, or 4 LMs for a 4:4:1
+	 * topology if the encoder asked for four DSCs, merged into a single
+	 * interface by the DSC 4HS merge.
 	 *
 	 * Add dspps to the reservation requirements if ctm or gamma_lut are requested
 	 *
@@ -1517,6 +1519,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
 
 	if (topology.num_intf == 2 && !topology.cwb_enabled)
 		topology.num_lm = 2;
+	else if (topology.num_dsc == 4)
+		topology.num_lm = 4;
 	else if (topology.num_dsc == 2)
 		topology.num_lm = 2;
 	else if (dpu_kms->catalog->caps->has_3d_merge &&
@@ -1768,6 +1772,7 @@ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 	int max_pingpong_width = msm_display_get_max_pingpong_width(dpu_kms);
 	u64 adjusted_mode_clk;
+	u32 num_lm;
 
 	/* if there is no 3d_mux block we cannot merge LMs so we cannot
 	 * split the large layer into 2 LMs, filter out such modes
@@ -1783,9 +1788,16 @@ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
 	adjusted_mode_clk = dpu_core_perf_adjusted_mode_clk(dpu_core_perf_mode_active_rate(mode),
 							    dpu_kms->perf.perf_cfg);
 
-	adjusted_mode_clk = div_u64(adjusted_mode_clk,
-				    dpu_crtc_num_lm_for_mode(dpu_kms, mode,
-							     max_pingpong_width));
+	/*
+	 * Four layer mixers can only drive an interface through the DSC 4HS
+	 * merge, which the encoders check the mode can use.
+	 */
+	if (dpu_kms_dsc_4hs_merge_supported(dpu_kms))
+		num_lm = 4;
+	else
+		num_lm = dpu_crtc_num_lm_for_mode(dpu_kms, mode, max_pingpong_width);
+
+	adjusted_mode_clk = div_u64(adjusted_mode_clk, num_lm);
 
 	/*
 	 * The given mode, adjusted for the perf clock factor, should not exceed

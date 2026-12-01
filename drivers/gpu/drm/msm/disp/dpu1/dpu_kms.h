@@ -169,4 +169,17 @@ void dpu_disable_vblank(struct msm_kms *kms, struct drm_crtc *crtc);
 
 unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name);
 
+/**
+ * dpu_kms_dsc_4hs_merge_supported - check whether four layer mixers can drive
+ *	a single interface, through four DSC encoders merged by the DSC 4HS merge
+ * @dpu_kms: the DPU
+ */
+static inline bool dpu_kms_dsc_4hs_merge_supported(const struct dpu_kms *dpu_kms)
+{
+	const struct dpu_mdss_cfg *catalog = dpu_kms->catalog;
+
+	return catalog->mdss_ver->core_major_ver >= 9 &&
+	       catalog->dsc_count >= 4 && catalog->mixer_count >= 4;
+}
+
 #endif /* __dpu_kms_H__ */

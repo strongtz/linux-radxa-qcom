@@ -30,6 +30,8 @@ struct msm_dp_bridge_state {
 	struct dp_sdp hdr_sdp;
 	bool fec_enabled;
 	bool dsc_enabled;
+	bool dsc_quad;
+	bool ppc4;
 	struct drm_dsc_config dsc;
 };
 

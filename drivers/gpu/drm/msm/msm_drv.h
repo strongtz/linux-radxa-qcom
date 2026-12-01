@@ -351,12 +351,28 @@ static inline const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 #endif
 
 struct msm_dp;
+
+/**
+ * struct msm_dp_dpu_caps - capabilities of the DPU driving a DP controller
+ * @dsc_max_width: maximum width of a stream compressed by two DSC encoders,
+ *	0 if DSC is not supported
+ * @max_active_rate_khz: maximum rate of active pixels two layer mixers can
+ *	process, 0 if unknown
+ * @dsc_quad: whether four DSC encoders can be merged into an interface,
+ *	for modes four layer mixers are needed for
+ */
+struct msm_dp_dpu_caps {
+	unsigned int dsc_max_width;
+	unsigned int max_active_rate_khz;
+	bool dsc_quad;
+};
+
 #ifdef CONFIG_DRM_MSM_DP
 int __init msm_dp_register(void);
 void __exit msm_dp_unregister(void);
 int msm_dp_modeset_init(struct msm_dp *dp_display, struct drm_device *dev,
 			 struct drm_encoder *encoder, bool yuv_supported,
-			 unsigned int dsc_max_width);
+			 const struct msm_dp_dpu_caps *caps);
 void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp_display);
 bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
 			       const struct drm_display_mode *mode,
@@ -367,6 +383,10 @@ struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *dp_display,
 					     struct drm_atomic_commit *state);
 bool msm_dp_is_yuv420_enabled(struct msm_dp *dp_display,
 			      struct drm_atomic_commit *state);
+bool msm_dp_is_dsc_quad(struct msm_dp *dp_display,
+			struct drm_atomic_commit *state);
+bool msm_dp_is_4ppc_enabled(struct msm_dp *dp_display,
+			    struct drm_atomic_commit *state);
 int msm_dp_get_mst_max_stream(struct msm_dp *dp_display);
 void msm_dp_set_mst_max_stream(struct msm_dp *dp, unsigned int max_streams);
 int msm_dp_mst_register(struct msm_dp *dp_display);
@@ -396,7 +416,7 @@ static inline int msm_dp_modeset_init(struct msm_dp *dp_display,
 				       struct drm_device *dev,
 				       struct drm_encoder *encoder,
 				       bool yuv_supported,
-				       unsigned int dsc_max_width)
+				       const struct msm_dp_dpu_caps *caps)
 {
 	return -EINVAL;
 }
@@ -426,6 +446,18 @@ msm_dp_get_dsc_config(struct msm_dp *dp_display, struct drm_atomic_commit *state
 
 static inline bool msm_dp_is_yuv420_enabled(struct msm_dp *dp_display,
 					    struct drm_atomic_commit *state)
+{
+	return false;
+}
+
+static inline bool msm_dp_is_dsc_quad(struct msm_dp *dp_display,
+				      struct drm_atomic_commit *state)
+{
+	return false;
+}
+
+static inline bool msm_dp_is_4ppc_enabled(struct msm_dp *dp_display,
+					  struct drm_atomic_commit *state)
 {
 	return false;
 }

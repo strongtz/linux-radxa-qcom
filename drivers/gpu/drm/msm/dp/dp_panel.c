@@ -653,6 +653,7 @@ void msm_dp_panel_tpg_config(struct msm_dp_panel *msm_dp_panel, bool enable)
  * @mode: the mode to compress
  * @bpc: the uncompressed component depth
  * @is_edp: whether the sink is an eDP panel
+ * @quad: whether the stream is compressed by four DSC encoders
  * @dsc: the DSC configuration to fill
  *
  * Compute the configuration used to compress @mode to MSM_DP_DSC_BPP_X16,
@@ -664,12 +665,13 @@ void msm_dp_panel_tpg_config(struct msm_dp_panel *msm_dp_panel, bool enable)
  */
 int msm_dp_panel_dsc_compute_config(const u8 dsc_dpcd[DP_DSC_RECEIVER_CAP_SIZE],
 				    const struct drm_display_mode *mode,
-				    unsigned int bpc, bool is_edp,
+				    unsigned int bpc, bool is_edp, bool quad,
 				    struct drm_dsc_config *dsc)
 {
 	/*
 	 * The compressed stream is split between two DSC encoders in the DPU,
-	 * and the DP controller supports up to four slices per line.
+	 * or four with one slice each, and the DP controller supports up to
+	 * four slices per line.
 	 */
 	static const unsigned int slice_counts[] = { 2, 4 };
 	static const unsigned int slice_heights[] = { 108, 16, 12, 15, 8 };
@@ -721,6 +723,9 @@ int msm_dp_panel_dsc_compute_config(const u8 dsc_dpcd[DP_DSC_RECEIVER_CAP_SIZE],
 
 	for (i = 0; i < ARRAY_SIZE(slice_counts); i++) {
 		unsigned int count = slice_counts[i];
+
+		if (quad && count != 4)
+			continue;
 
 		if (!(drm_dp_dsc_sink_slice_count_mask(dsc_dpcd, is_edp) &
 		      drm_dp_dsc_slice_count_to_mask(count)))
@@ -873,7 +878,7 @@ void msm_dp_panel_config_dsc(struct msm_dp_panel *msm_dp_panel, bool wide_bus_en
 	const struct msm_dp_display_mode *mode = &msm_dp_panel->msm_dp_mode;
 	const struct drm_dsc_config *dsc = &mode->dsc;
 	u32 bytes_per_line, bytes_per_pclk, eol, val;
-	unsigned int num, den, div;
+	unsigned int num, den, div, ppc;
 
 	if (!mode->dsc_enabled) {
 		msm_dp_write_pn(panel, MMSS_DP_DSC_DTO, 0x0);
@@ -891,18 +896,22 @@ void msm_dp_panel_config_dsc(struct msm_dp_panel *msm_dp_panel, bool wide_bus_en
 
 	/*
 	 * The DPU interface transfers 3 bytes of compressed data per pixel
-	 * clock, or 6 when the data bus is widened. The DTO slows the pixel
-	 * clock down accordingly: f_pclk'' = f_pclk * bpp / 24, independently
-	 * of the bus width.
+	 * clock, or 6 when the data bus is widened. The pixel clock runs at
+	 * the pixel rate divided by the number of pixels the interface takes
+	 * per clock: one, two on the wide bus, or four. The DTO slows it down
+	 * to the rate of the compressed data:
+	 * f_pclk'' = f_pclk * ppc * bpp / (8 * bytes_per_pclk).
 	 */
 	bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
 	bytes_per_pclk = wide_bus_en ? 6 : 3;
 	eol = round_up(bytes_per_line, bytes_per_pclk) - bytes_per_line;
 
-	div = gcd(dsc->bits_per_pixel, 24 << 4);
-	num = dsc->bits_per_pixel / div;
-	den = (24 << 4) / div;
-	if (WARN_ON(num > FIELD_MAX(DP_DSC_DTO_NUMERATOR) ||
+	ppc = mode->ppc4 ? 4 : wide_bus_en ? 2 : 1;
+	div = gcd(dsc->bits_per_pixel * ppc, (8 * bytes_per_pclk) << 4);
+	num = dsc->bits_per_pixel * ppc / div;
+	den = ((8 * bytes_per_pclk) << 4) / div;
+	if (WARN_ON(num > den ||
+		    num > FIELD_MAX(DP_DSC_DTO_NUMERATOR) ||
 		    den > FIELD_MAX(DP_DSC_DTO_DENOMINATOR)))
 		return;
 

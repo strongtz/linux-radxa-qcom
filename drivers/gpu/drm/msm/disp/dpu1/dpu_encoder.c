@@ -170,6 +170,7 @@ enum dpu_enc_rc_states {
  * @topology:                   topology of the display
  * @idle_timeout:		idle timeout duration in milliseconds
  * @wide_bus_en:		wide bus is enabled on this interface
+ * @ppc4:			the interface takes four pixels per clock
  * @yuv420:			the DP stream is sent in YCbCr 4:2:0
  * @dsc:			drm_dsc_config pointer, for DSC-enabled encoders
  * @dsc_cfg:			copy of the DSC configuration of the display, the
@@ -217,6 +218,7 @@ struct dpu_encoder_virt {
 	u32 idle_timeout;
 
 	bool wide_bus_en;
+	bool ppc4;
 	bool yuv420;
 
 	/* DSC configuration */
@@ -270,6 +272,19 @@ bool dpu_encoder_needs_periph_flush(struct dpu_encoder_phys *phys_enc)
  * dpu_encoder_is_widebus_enabled - return bool value if widebus is enabled
  * @drm_enc:    Pointer to previously created drm encoder structure
  */
+/**
+ * dpu_encoder_is_4ppc_enabled - check whether the interface of the encoder
+ *	takes four pixels per clock
+ * @drm_enc: the encoder
+ *
+ * Returns: true if the DP interface of @drm_enc takes four pixels per clock,
+ * false if it takes two (on the wide bus) or one.
+ */
+bool dpu_encoder_is_4ppc_enabled(const struct drm_encoder *drm_enc)
+{
+	return to_dpu_encoder_virt(drm_enc)->ppc4;
+}
+
 bool dpu_encoder_is_widebus_enabled(const struct drm_encoder *drm_enc)
 {
 	const struct dpu_encoder_virt *dpu_enc;
@@ -718,6 +733,16 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 			topology->num_dsc = 2;
 		else
 			topology->num_dsc = 1;
+
+		/*
+		 * A DP stream too fast for two layer mixers is processed by
+		 * four, whose four DSC encoders are merged into the interface.
+		 */
+		if (disp_info->intf_type == INTF_DP &&
+		    drm_enc->encoder_type != DRM_MODE_ENCODER_DPMST &&
+		    msm_dp_is_dsc_quad(priv->kms->dp[disp_info->h_tile_instance[0]],
+				       state))
+			topology->num_dsc = 4;
 	}
 
 	connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
@@ -1374,6 +1399,7 @@ out:
 static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 					struct drm_atomic_commit *state)
 {
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
 	struct dpu_encoder_virt *dpu_enc = NULL;
 	int ret = 0;
 	struct drm_display_mode *cur_mode = NULL;
@@ -1402,6 +1428,11 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 	cur_mode = &dpu_enc->base.crtc->state->adjusted_mode;
 
 	dpu_enc->wide_bus_en = dpu_encoder_is_widebus_enabled(drm_enc);
+	dpu_enc->ppc4 = dpu_enc->wide_bus_en &&
+			dpu_enc->disp_info.intf_type == INTF_DP &&
+			drm_enc->encoder_type != DRM_MODE_ENCODER_DPMST &&
+			msm_dp_is_4ppc_enabled(priv->kms->dp[dpu_enc->disp_info.h_tile_instance[0]],
+					       state);
 
 	trace_dpu_enc_enable(DRMID(drm_enc), cur_mode->hdisplay,
 			     cur_mode->vdisplay);

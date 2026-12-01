@@ -111,15 +111,18 @@ static void drm_mode_to_intf_timing_params(
 	}
 
 	/*
-	 * for DP, divide the horizonal parameters by 2 when
-	 * widebus is enabled
+	 * for DP, divide the horizonal parameters by the number of pixels the
+	 * interface takes per clock: 2 when widebus is enabled, or 4
 	 */
 	if (phys_enc->hw_intf->cap->type == INTF_DP && timing->wide_bus_en) {
-		timing->width = timing->width >> 1;
-		timing->xres = timing->xres >> 1;
-		timing->h_back_porch = timing->h_back_porch >> 1;
-		timing->h_front_porch = timing->h_front_porch >> 1;
-		timing->hsync_pulse_width = timing->hsync_pulse_width >> 1;
+		unsigned int shift =
+			dpu_encoder_is_4ppc_enabled(phys_enc->parent) ? 2 : 1;
+
+		timing->width = timing->width >> shift;
+		timing->xres = timing->xres >> shift;
+		timing->h_back_porch = timing->h_back_porch >> shift;
+		timing->h_front_porch = timing->h_front_porch >> shift;
+		timing->hsync_pulse_width = timing->hsync_pulse_width >> shift;
 	}
 
 	/*

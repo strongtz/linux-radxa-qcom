@@ -653,22 +653,34 @@ static int _dpu_kms_initialize_displayport(struct drm_device *dev,
 {
 	struct drm_encoder *encoder = NULL;
 	struct msm_display_info info;
+	struct msm_dp_dpu_caps dp_caps = {};
+	unsigned int clk_factor;
 	bool yuv_supported;
-	unsigned int dsc_max_width = 0;
 	unsigned int intf_count;
+	u64 max_rate;
 	int rc;
 	int i, stream_cnt;
 
 	/*
-	 * A compressed DP stream is always split between two DSC encoders,
-	 * see dpu_encoder_update_topology().
+	 * A compressed DP stream is split between two DSC encoders, or four
+	 * if four layer mixers are needed, see dpu_encoder_update_topology().
 	 */
 	if (dpu_kms->catalog->dsc_count >= 2) {
 		if (dpu_kms->catalog->mdss_ver->core_major_ver < 6)
-			dsc_max_width = 2 * DPU_1_x_MAX_DSC_ENCODER_WIDTH;
+			dp_caps.dsc_max_width = 2 * DPU_1_x_MAX_DSC_ENCODER_WIDTH;
 		else
-			dsc_max_width = 2 * DPU_8_x_MAX_DSC_ENCODER_WIDTH;
+			dp_caps.dsc_max_width = 2 * DPU_8_x_MAX_DSC_ENCODER_WIDTH;
 	}
+
+	/*
+	 * The rate of active pixels two layer mixers can process, each taking
+	 * one pixel per MDP clock, see _dpu_core_perf_calc_clk().
+	 */
+	clk_factor = dpu_kms->catalog->perf->clk_inefficiency_factor ?: 100;
+	max_rate = (u64)dpu_kms->perf.max_core_clk_rate / 1000 * 100 *
+		   (dpu_kms->catalog->caps->has_3d_merge ? 2 : 1);
+	dp_caps.max_active_rate_khz = div_u64(max_rate, clk_factor);
+	dp_caps.dsc_quad = dpu_kms_dsc_4hs_merge_supported(dpu_kms);
 
 	for (i = 0; i < ARRAY_SIZE(priv->kms->dp); i++) {
 		if (!priv->kms->dp[i])
@@ -687,7 +699,7 @@ static int _dpu_kms_initialize_displayport(struct drm_device *dev,
 
 		yuv_supported = !!dpu_kms->catalog->cdm;
 		rc = msm_dp_modeset_init(priv->kms->dp[i], dev, encoder, yuv_supported,
-					 dsc_max_width);
+					 &dp_caps);
 		if (rc) {
 			DPU_ERROR("modeset_init failed for DP, rc = %d\n", rc);
 			return rc;

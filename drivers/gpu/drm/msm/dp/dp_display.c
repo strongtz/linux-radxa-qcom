@@ -92,8 +92,14 @@ struct msm_dp_display_private {
 	u32 hpd_isr_status;
 
 	bool wide_bus_supported;
+	/* The DPU interface can take four pixels per clock. */
+	bool ppc4_supported;
 	/* Maximum width of a compressed stream, 0 if DSC is not supported. */
 	unsigned int dsc_max_width;
+	/* Maximum rate of active pixels two layer mixers can process. */
+	unsigned int max_active_rate_khz;
+	/* Four DSC encoders can be merged into the interface. */
+	bool dsc_quad_supported;
 
 	struct msm_dp_audio *audio;
 
@@ -120,6 +126,7 @@ struct msm_dp_desc {
 	phys_addr_t io_start;
 	unsigned int id;
 	bool wide_bus_supported;
+	bool ppc4_supported;
 };
 
 static const struct msm_dp_desc msm_dp_desc_glymur[] = {
@@ -179,10 +186,14 @@ static const struct msm_dp_desc msm_dp_desc_sm8650[] = {
 };
 
 static const struct msm_dp_desc msm_dp_desc_x1e80100[] = {
-	{ .io_start = 0x0ae90000, .id = MSM_DP_CONTROLLER_0, .wide_bus_supported = true },
-	{ .io_start = 0x0ae98000, .id = MSM_DP_CONTROLLER_1, .wide_bus_supported = true },
-	{ .io_start = 0x0ae9a000, .id = MSM_DP_CONTROLLER_2, .wide_bus_supported = true },
-	{ .io_start = 0x0aea0000, .id = MSM_DP_CONTROLLER_3, .wide_bus_supported = true },
+	{ .io_start = 0x0ae90000, .id = MSM_DP_CONTROLLER_0,
+	  .wide_bus_supported = true, .ppc4_supported = true },
+	{ .io_start = 0x0ae98000, .id = MSM_DP_CONTROLLER_1,
+	  .wide_bus_supported = true, .ppc4_supported = true },
+	{ .io_start = 0x0ae9a000, .id = MSM_DP_CONTROLLER_2,
+	  .wide_bus_supported = true, .ppc4_supported = true },
+	{ .io_start = 0x0aea0000, .id = MSM_DP_CONTROLLER_3,
+	  .wide_bus_supported = true, .ppc4_supported = true },
 	{}
 };
 
@@ -979,6 +990,7 @@ static int msm_dp_display_set_mode(struct msm_dp *msm_dp_display,
 	msm_dp_panel->msm_dp_mode.out_fmt_is_yuv_420 = state->yuv420;
 	msm_dp_panel->msm_dp_mode.fec_enabled = state->fec_enabled;
 	msm_dp_panel->msm_dp_mode.dsc_enabled = state->dsc_enabled;
+	msm_dp_panel->msm_dp_mode.ppc4 = state->ppc4;
 	if (state->dsc_enabled)
 		msm_dp_panel->msm_dp_mode.dsc = state->dsc;
 
@@ -1015,6 +1027,39 @@ static bool msm_dp_display_yuv420_supported(struct msm_dp_display_private *dp,
 }
 
 /*
+ * Modes that two layer mixers of the DPU cannot process at the maximum MDP
+ * clock need four of them, which can only drive a single interface through
+ * four DSC encoders merged by the DSC 4HS merge.
+ *
+ * The mixers only process the active pixels of a line, in the time of the
+ * whole line, as accounted by the DPU core clock. The Windows driver of
+ * X1E80100 votes 544 MHz for 3840x2160@120 (CTA timing, htotal 4400) on two
+ * mixers, which matches the rate of active pixels and not the pixel clock.
+ */
+static bool msm_dp_display_needs_dsc_quad(const struct msm_dp_display_private *dp,
+					  const struct drm_display_mode *mode)
+{
+	u64 active_rate_khz;
+
+	if (!dp->max_active_rate_khz || !mode->htotal)
+		return false;
+
+	active_rate_khz = div_u64((u64)mode->clock * mode->hdisplay, mode->htotal);
+
+	return active_rate_khz > dp->max_active_rate_khz;
+}
+
+/*
+ * The DPU interface takes two pixels per clock on the wide bus. Modes that
+ * are too fast for the pixel clock even then need it to take four, which is
+ * only supported for compressed streams.
+ */
+static bool msm_dp_display_needs_4ppc(const struct drm_display_mode *mode)
+{
+	return mode->clock / 2 > DP_MAX_PIXEL_CLK_KHZ;
+}
+
+/*
  * Check whether a mode can be compressed for a device with the DSC
  * capabilities @dsc_dpcd, reached through a link that carries FEC if @fec.
  */
@@ -1035,6 +1080,17 @@ static bool msm_dp_display_dsc_supported(struct msm_dp_display_private *dp,
 
 	if (dp->panel->video_test || mode->hdisplay > dp->dsc_max_width ||
 	    drm_mode_is_420_only(info, mode))
+		return false;
+
+	if (msm_dp_display_needs_dsc_quad(dp, mode) && !dp->dsc_quad_supported)
+		return false;
+
+	/*
+	 * With four pixels per clock, the DTO can only keep up with up to
+	 * 12 bpp, which covers MSM_DP_DSC_BPP_X16.
+	 */
+	if (msm_dp_display_needs_4ppc(mode) &&
+	    (!dp->ppc4_supported || mode->clock / 4 > DP_MAX_PIXEL_CLK_KHZ))
 		return false;
 
 	if (!drm_dp_sink_supports_dsc(dsc_dpcd))
@@ -1063,6 +1119,7 @@ static int msm_dp_display_compute_dsc(struct msm_dp_display_private *dp,
 
 		ret = msm_dp_panel_dsc_compute_config(dsc_dpcd, mode, bpcs[i],
 						      dp->msm_dp_display.is_edp,
+						      msm_dp_display_needs_dsc_quad(dp, mode),
 						      dsc);
 		if (ret)
 			continue;
@@ -1114,6 +1171,8 @@ static int msm_dp_display_compute_sst_dsc(struct msm_dp_display_private *dp,
 		return -ENOSPC;
 
 	state->dsc_enabled = true;
+	state->dsc_quad = msm_dp_display_needs_dsc_quad(dp, mode);
+	state->ppc4 = msm_dp_display_needs_4ppc(mode);
 	state->fec_enabled = !is_edp;
 
 	return 0;
@@ -1146,6 +1205,11 @@ int msm_dp_display_mst_compute_dsc(struct msm_dp *msm_dp_display,
 
 	guard(mutex)(&dp->plugged_lock);
 
+	/* MST streams only use two DSC encoders and two pixels per clock. */
+	if (msm_dp_display_needs_dsc_quad(dp, mode) ||
+	    msm_dp_display_needs_4ppc(mode))
+		return -EOPNOTSUPP;
+
 	if (!msm_dp_display_dsc_supported(dp, info, mode, dsc_dpcd,
 					  state->fec_enabled))
 		return -EOPNOTSUPP;
@@ -1166,7 +1230,9 @@ static bool msm_dp_display_dsc_mode_valid(struct msm_dp_display_private *dp,
 
 	/* Every DSC sink supports 8 bpc input. */
 	if (msm_dp_panel_dsc_compute_config(dp->panel->dsc_dpcd, mode, 8,
-					    dp->msm_dp_display.is_edp, &dsc))
+					    dp->msm_dp_display.is_edp,
+					    msm_dp_display_needs_dsc_quad(dp, mode),
+					    &dsc))
 		return false;
 
 	return msm_dp_utils_dsc_link_fits(mode->clock, mode->hdisplay,
@@ -1197,8 +1263,17 @@ msm_dp_display_mode_valid_format(struct msm_dp_display_private *dp,
 	if (yuv420 || dp->wide_bus_supported)
 		mode_pclk_khz /= 2;
 
-	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
-		return MODE_CLOCK_HIGH;
+	/*
+	 * Modes too fast for the pixel clock or for two layer mixers can only
+	 * be sent compressed, with four pixels per clock or four DSC encoders.
+	 */
+	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ ||
+	    msm_dp_display_needs_dsc_quad(dp, mode)) {
+		if (yuv420 || !msm_dp_display_dsc_mode_valid(dp, info, mode))
+			return MODE_CLOCK_HIGH;
+
+		return MODE_OK;
+	}
 
 	mode_bpp = info->bpc * num_components;
 	if (!mode_bpp)
@@ -1243,6 +1318,7 @@ int msm_dp_display_atomic_check(struct msm_dp *msm_dp_display,
 	struct msm_dp_display_private *dp;
 	unsigned int clock = mode->clock;
 	unsigned int max_bpc = conn_state->max_requested_bpc ?: 8;
+	bool needs_dsc;
 	int bpp, ret;
 
 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
@@ -1250,6 +1326,8 @@ int msm_dp_display_atomic_check(struct msm_dp *msm_dp_display,
 	guard(mutex)(&dp->plugged_lock);
 
 	state->dsc_enabled = false;
+	state->dsc_quad = false;
+	state->ppc4 = false;
 	state->fec_enabled = false;
 
 	if (!dp->link->link_caps_valid)
@@ -1278,12 +1356,18 @@ int msm_dp_display_atomic_check(struct msm_dp *msm_dp_display,
 
 	/*
 	 * Only compress the stream when it does not fit the link otherwise,
-	 * but prefer compression to a reduced component depth. A YCbCr 4:2:0
+	 * but prefer compression to a reduced component depth, or when it is
+	 * too fast for the pixel clock or for two layer mixers. A YCbCr 4:2:0
 	 * stream is never compressed.
 	 */
-	if (allow_dsc && !state->yuv420 && bpp < 24 &&
+	needs_dsc = (!state->yuv420 && msm_dp_display_needs_4ppc(mode)) ||
+		    msm_dp_display_needs_dsc_quad(dp, mode);
+
+	if (allow_dsc && !state->yuv420 && (bpp < 24 || needs_dsc) &&
 	    !msm_dp_display_compute_sst_dsc(dp, state, info, mode, max_bpc))
 		bpp = state->dsc.bits_per_component * 3;
+	else if (needs_dsc)
+		return -EINVAL;
 
 	if (bpp < 0)
 		return bpp;
@@ -2256,6 +2340,7 @@ static int msm_dp_display_probe(struct platform_device *pdev)
 	dp->id = desc->id;
 	dp->msm_dp_display.connector_type = msm_dp_display_get_connector_type(pdev, desc);
 	dp->wide_bus_supported = desc->wide_bus_supported;
+	dp->ppc4_supported = desc->ppc4_supported;
 	dp->msm_dp_display.is_edp =
 		(dp->msm_dp_display.connector_type == DRM_MODE_CONNECTOR_eDP);
 	dp->hpd_isr_status = 0;
@@ -2530,6 +2615,42 @@ bool msm_dp_is_yuv420_enabled(struct msm_dp *msm_dp_display,
 	return dp_state && dp_state->yuv420;
 }
 
+/**
+ * msm_dp_is_dsc_quad() - check whether the SST stream uses four DSC encoders
+ * @msm_dp_display: the DP controller
+ * @state: the atomic commit
+ *
+ * Returns: true if the SST stream in @state is compressed by four DSC
+ * encoders, fed by four layer mixers and merged into the interface.
+ */
+bool msm_dp_is_dsc_quad(struct msm_dp *msm_dp_display,
+			struct drm_atomic_commit *state)
+{
+	const struct msm_dp_bridge_state *dp_state;
+
+	dp_state = msm_dp_get_stream_state(msm_dp_display, state);
+
+	return dp_state && dp_state->dsc_enabled && dp_state->dsc_quad;
+}
+
+/**
+ * msm_dp_is_4ppc_enabled() - check whether the interface takes 4 pixels per clock
+ * @msm_dp_display: the DP controller
+ * @state: the atomic commit
+ *
+ * Returns: true if the DPU interface feeds the SST stream in @state with four
+ * pixels per pixel clock instead of two.
+ */
+bool msm_dp_is_4ppc_enabled(struct msm_dp *msm_dp_display,
+			    struct drm_atomic_commit *state)
+{
+	const struct msm_dp_bridge_state *dp_state;
+
+	dp_state = msm_dp_get_stream_state(msm_dp_display, state);
+
+	return dp_state && dp_state->dsc_enabled && dp_state->ppc4;
+}
+
 void msm_dp_display_debugfs_init(struct msm_dp *msm_dp_display, struct dentry *root, bool is_edp)
 {
 	struct msm_dp_display_private *dp;
@@ -2546,7 +2667,7 @@ void msm_dp_display_debugfs_init(struct msm_dp *msm_dp_display, struct dentry *r
 
 int msm_dp_modeset_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
 			struct drm_encoder *encoder, bool yuv_supported,
-			unsigned int dsc_max_width)
+			const struct msm_dp_dpu_caps *caps)
 {
 	struct msm_dp_display_private *msm_dp_priv;
 	int ret;
@@ -2554,7 +2675,9 @@ int msm_dp_modeset_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
 	msm_dp_display->drm_dev = dev;
 
 	msm_dp_priv = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
-	msm_dp_priv->dsc_max_width = dsc_max_width;
+	msm_dp_priv->dsc_max_width = caps->dsc_max_width;
+	msm_dp_priv->max_active_rate_khz = caps->max_active_rate_khz;
+	msm_dp_priv->dsc_quad_supported = caps->dsc_quad;
 
 	ret = msm_dp_bridge_init(msm_dp_display, dev, encoder, yuv_supported);
 	if (ret) {

@@ -23,6 +23,8 @@ struct msm_dp_display_mode {
 	bool out_fmt_is_yuv_420;
 	bool fec_enabled;
 	bool dsc_enabled;
+	/* the DPU interface takes four pixels per clock */
+	bool ppc4;
 	struct drm_dsc_config dsc;
 };
 
@@ -86,7 +88,7 @@ void msm_dp_panel_tpg_config(struct msm_dp_panel *msm_dp_panel, bool enable);
 
 int msm_dp_panel_dsc_compute_config(const u8 dsc_dpcd[DP_DSC_RECEIVER_CAP_SIZE],
 				    const struct drm_display_mode *mode,
-				    unsigned int bpc, bool is_edp,
+				    unsigned int bpc, bool is_edp, bool quad,
 				    struct drm_dsc_config *dsc);
 bool msm_dp_panel_dsc_capable(const struct msm_dp_panel *msm_dp_panel);
 void msm_dp_panel_config_dsc(struct msm_dp_panel *msm_dp_panel, bool wide_bus_en,
