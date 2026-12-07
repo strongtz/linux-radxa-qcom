@@ -7,7 +7,6 @@
 #include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
-#include <linux/suspend.h>
 
 #include "qcom.h"
 
@@ -384,7 +383,7 @@ static void qca808x_power_off(void *data)
 		regulator_bulk_disable(priv->num_supplies, priv->supplies);
 }
 
-/* Power the PHY back up if qca808x_suspend() turned it off */
+/* Power the PHY back up if qca808x_suspend() released its supplies */
 static int qca808x_power_restore(struct phy_device *phydev)
 {
 	struct qca808x_priv *priv = phydev->priv;
@@ -736,9 +735,10 @@ static int qca808x_set_wol(struct phy_device *phydev,
 }
 
 /*
- * phy_suspend() does not get here while Wake-on-LAN is armed, so the PHY can
- * be powered off entirely across system sleep. Otherwise, e.g. while the
- * interface is down, only set BMCR_PDOWN so that the PHY stays accessible.
+ * A suspended PHY does not need its supplies, and phy_suspend() does not get
+ * here while Wake-on-LAN is armed. Release them also outside of system sleep,
+ * e.g. when the interface goes down: phylib does not suspend the PHY again
+ * when the system goes to sleep later, and the supplies would stay on.
  */
 static int qca808x_suspend(struct phy_device *phydev)
 {
@@ -746,7 +746,7 @@ static int qca808x_suspend(struct phy_device *phydev)
 	int ret;
 
 	ret = genphy_suspend(phydev);
-	if (ret || !priv->num_supplies || !pm_suspend_in_progress())
+	if (ret || !priv->num_supplies)
 		return ret;
 
 	ret = regulator_bulk_disable(priv->num_supplies, priv->supplies);
